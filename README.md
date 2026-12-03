@@ -6,7 +6,7 @@
 > - **基线版本**：上游 `v1.2.3`（commit [`07ebec3`](https://github.com/ColdP/HyperChanger/commit/07ebec3)）。
 > - **许可证**：沿用上游 **AGPL-3.0-or-later**。依 AGPL 要求，本二改同样开放全部源码，并在此标注修改。
 > - **反馈渠道**：本二改的问题请提到本仓库 Issues，**请不要打扰原作者**；上游的 Telegram 群、QQ 群与本二改无关。
-> - **构建产物**：APK 由 GitHub Actions 自动构建，为 **debug 签名**版本，仅供测试；刷入前请备份，并保留用 Vector / LSPosed / Recovery 禁用模块的退路。
+> - **构建产物**：APK 由 GitHub Actions 自动构建，使用本仓库**固定的产品证书签名**（非官方签名），后续版本可直接覆盖升级，无需卸载；刷入前仍请备份，并保留用 Vector / LSPosed / Recovery 禁用模块的退路。
 >
 > 除上述性能改动外，其余一切设计与实现版权归原作者 btm_m 及各位贡献者所有。
 

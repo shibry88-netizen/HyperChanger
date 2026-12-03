@@ -6,7 +6,7 @@
 > - **Baseline**: upstream `v1.2.3` (commit [`07ebec3`](https://github.com/ColdP/HyperChanger/commit/07ebec3)).
 > - **License**: **AGPL-3.0-or-later**, as upstream. All source of this modified version is published here, with the modifications marked, as AGPL requires.
 > - **Support**: please file issues in this repository only; do not contact the original author. Upstream Telegram/QQ groups are unrelated to this build.
-> - **Artifacts**: APKs are built by GitHub Actions and **debug-signed**, for testing only. Back up before flashing and keep a way to disable the module via Vector / LSPosed / Recovery.
+> - **Artifacts**: APKs are built by GitHub Actions and signed with this repository's **fixed product keystore** (not the official key), so later builds upgrade in place without uninstalling. Back up before flashing and keep a way to disable the module via Vector / LSPosed / Recovery.
 >
 > Everything except the performance changes described above remains the work of btm_m and the upstream contributors.
 
