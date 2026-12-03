@@ -90,8 +90,9 @@ final class ArtUri {
     /**
      * The URL to actually ask for: the one the player published, with the scheme forced to https
      * and - for NetEase's CDN, which has no other way to say it - the size put in the query. Null
-     * for anything this does not read, which includes content:// and file:// artwork: those have
-     * their own reader in Prefetch and never needed a scheme fixing.
+     * for anything this does not read over the network, which includes content:// and file://
+     * artwork: those are read through the resolver instead (see keyOf and fetch) and never needed
+     * a scheme fixing.
      */
     static String readable(String uri) {
         String u = httpsOnly(uri);
@@ -108,21 +109,60 @@ final class ArtUri {
     }
 
     /**
+     * The key this class caches and tracks a read under: the URL with the scheme forced to https,
+     * or a content:// (file://) URI taken exactly as the player published it. Null for a scheme
+     * nothing here can read.
+     *
+     * content:// is in here because a player is free to publish its cover that way, and on
+     * HyperOS a great many do - QQ Music among them. Those reads do not go over the network
+     * (fetch hands them to the resolver), but they need the same in-flight bookkeeping and the
+     * same short wait, otherwise the caller is told "this player has no artwork" while the
+     * picture is one binder call away.
+     */
+    static String keyOf(String uri) {
+        if (uri == null || uri.isEmpty()) return null;
+        String u = httpsOnly(uri);
+        if (u != null) return u;
+        return uri.startsWith("content://") || uri.startsWith("file://") ? uri : null;
+    }
+
+    /**
+     * Extra headers for one artwork request. QQ Music's CDN sits behind a hot-link check that
+     * wants its own site as the referer; every other player seen here serves the same picture to
+     * a bare GET, so this stays one narrow exception rather than a general rule.
+     */
+    private static String[] headersFor(String url) {
+        if (url.contains("gtimg.cn") || url.contains("y.qq.com") || url.contains("qqmusic")) {
+            return new String[]{"Referer", "https://y.qq.com/"};
+        }
+        return new String[0];
+    }
+
+    /**
      * The picture, now. Runs on the caller's thread - only Prefetch's worker and mc-art call it -
      * and answers null rather than throwing, like every other read in this module.
      */
     static Bitmap fetch(String uri) {
         String url = readable(uri);
-        if (url == null) return null;
+        if (url == null) {
+            // Not a URL: a content:// (or file://) cover, read through the resolver - the same
+            // reader the queue prefetch uses, applied to the track that is playing. This is the
+            // only road a player that publishes its cover this way has, QQ Music among them.
+            Bitmap local = Prefetch.read(uri);
+            if (local != null) {
+                Xp.log(TAG + local.getWidth() + "x" + local.getHeight() + " from " + uri);
+            }
+            return local;
+        }
         String plain = httpsOnly(uri);
         long t0 = SystemClock.uptimeMillis();
-        Bitmap b = decode(Http.request(url, "MCArt", null));
+        Bitmap b = decode(Http.request(url, "MCArt", null, headersFor(url)));
         if (b == null && !url.equals(plain)) {
             // Only the size this added was a guess about somebody else's server, and a path that
             // does not take it answers 404 rather than the picture. Asking again without it is
             // worth one request; asking again over the scheme is not, because that one the
             // platform refuses before it leaves the phone.
-            b = decode(Http.request(plain, "MCArt", null));
+            b = decode(Http.request(plain, "MCArt", null, headersFor(plain)));
         }
         if (b == null) {
             Xp.log(TAG + "nothing readable at " + uri);
@@ -159,22 +199,28 @@ final class ArtUri {
      * from the main thread - which AlbumArt.albumArt() is.
      */
     static Bitmap peek(String uri) {
-        String url = readable(uri);
-        if (url == null) return null;
+        // The queue prefetch reads the same URIs for the tracks either side of a press, and on a
+        // player that publishes a queue the one playing is among them - same URI, same picture,
+        // already read. Ask it first and for every scheme: a content:// cover is only ever read
+        // that way, so checking the URL-shaped ones first left those players looking like they
+        // had no artwork at all.
+        Bitmap pre = Prefetch.cached(uri);
+        if (pre != null && !pre.isRecycled()) {
+            String k = keyOf(uri);
+            if (k != null) {
+                synchronized (CACHE) {
+                    CACHE.put(k, pre);
+                }
+            }
+            return pre;
+        }
+        String key = keyOf(uri);
+        if (key == null) return null;
         synchronized (CACHE) {
-            Bitmap b = CACHE.get(url);
+            Bitmap b = CACHE.get(key);
             if (b != null && !b.isRecycled()) return b;
         }
-        // The queue prefetch reads the same URLs for the tracks either side of a press, and on a
-        // player that publishes a queue the one playing is among them - same URL, same picture,
-        // already downloaded. Its copy is taken as it is: that skips the wait and the request.
-        Bitmap pre = Prefetch.cached(uri);
-        if (pre != null) {
-            synchronized (CACHE) {
-                CACHE.put(url, pre);
-            }
-        }
-        return pre;
+        return null;
     }
 
     /**
@@ -182,14 +228,14 @@ final class ArtUri {
      * nothing at all for a URL that has arrived, is being read, or has already failed.
      */
     static void warm(final String uri) {
-        final String url = readable(uri);
-        if (url == null) return;
+        final String key = keyOf(uri);
+        if (key == null) return;
         if (peek(uri) != null) return;
         long now = SystemClock.uptimeMillis();
         synchronized (CACHE) {
-            if (INFLIGHT.contains(url)) return;
-            INFLIGHT.add(url);
-            ASKED.put(url, now);
+            if (INFLIGHT.contains(key)) return;
+            INFLIGHT.add(key);
+            ASKED.put(key, now);
             trim(ASKED);
         }
         work().post(new Runnable() {
@@ -197,12 +243,12 @@ final class ArtUri {
             public void run() {
                 final Bitmap b = fetch(uri);
                 synchronized (CACHE) {
-                    INFLIGHT.remove(url);
+                    INFLIGHT.remove(key);
                     if (b != null) {
-                        DEAD.remove(url);
-                        CACHE.put(url, b);
+                        DEAD.remove(key);
+                        CACHE.put(key, b);
                     } else {
-                        DEAD.add(url);
+                        DEAD.add(key);
                         trim(DEAD);
                     }
                 }
@@ -216,11 +262,11 @@ final class ArtUri {
      * finds it), it failed, or the window is out with the read still going.
      */
     static boolean waiting(String uri) {
-        String url = readable(uri);
-        if (url == null) return false;
+        String key = keyOf(uri);
+        if (key == null) return false;
         synchronized (CACHE) {
-            if (CACHE.containsKey(url) || DEAD.contains(url)) return false;
-            Long asked = ASKED.get(url);
+            if (CACHE.containsKey(key) || DEAD.contains(key)) return false;
+            Long asked = ASKED.get(key);
             return asked != null && SystemClock.uptimeMillis() - asked < WAIT_MS;
         }
     }

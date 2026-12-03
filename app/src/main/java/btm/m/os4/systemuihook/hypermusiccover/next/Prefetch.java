@@ -525,4 +525,21 @@ final class Prefetch {
             return null;
         }
     }
+
+    /**
+     * One artwork URI, read now on the calling thread: http(s) through ArtUri, anything else
+     * through the resolver. The same two roads [load] takes for a queue entry, exposed so ArtUri
+     * can read the cover the player published for the track that is playing - a content:// cover
+     * had no reader outside the queue before, which left those players with no artwork whenever
+     * the card thumbnail happened to be empty (QQ Music on HyperOS, reported 2026-12-04).
+     */
+    static Bitmap read(String uri) {
+        if (uri == null || uri.isEmpty()) return null;
+        try {
+            return load(Uri.parse(uri));
+        } catch (Throwable t) {
+            Xp.log(TAG + "could not read " + uri + ": " + t);
+            return null;
+        }
+    }
 }

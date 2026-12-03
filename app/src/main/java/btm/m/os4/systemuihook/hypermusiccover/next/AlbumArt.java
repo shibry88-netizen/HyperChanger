@@ -75,10 +75,14 @@ public final class AlbumArt {
                     return b;
                 }
                 String uri = artworkUri(md);
-                if (sessionBits != null && uri != null) {
+                if (uri != null) {
+                    // Asked even when the caller passed no sessionBits: the precompose path
+                    // (allowCard=false, sessionBits=null) is exactly where a player that
+                    // publishes art as a URI - http or content:// - has nothing at all unless
+                    // this is read, and it is the first thing a wake asks for.
                     Bitmap got = ArtUri.peek(uri);
                     if (got != null) {
-                        sessionBits[0] = 1;
+                        if (sessionBits != null) sessionBits[0] = 1;
                         Xp.log(Main.TAG + "album art from " + c.getPackageName()
                                 + "'s own artwork URI " + got.getWidth() + "x" + got.getHeight()
                                 + " \"" + md.getString(MediaMetadata.METADATA_KEY_TITLE) + "\"");
@@ -89,7 +93,7 @@ public final class AlbumArt {
                     // which is every try but the last one, and the last one would otherwise push
                     // nothing at all. Past the window, or once the read has failed, this falls
                     // through to the card exactly as it did before.
-                    if (ArtUri.waiting(uri) && !allowCard) {
+                    if (sessionBits != null && ArtUri.waiting(uri) && !allowCard) {
                         sessionBits[0] = 0;
                         Xp.log(Main.TAG + c.getPackageName() + " carries no bitmap, reading its artwork"
                                 + " URI (" + uri + ")");
