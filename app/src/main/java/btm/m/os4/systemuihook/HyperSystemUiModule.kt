@@ -4136,7 +4136,15 @@ class HyperSystemUiModule : XposedModule() {
     private val volumeMaterialDispatching = ThreadLocal<Boolean>()
     private val standaloneSoftGlassSurfaces = Collections.synchronizedSet(Collections.newSetFromMap(WeakHashMap<View, Boolean>()))
     private val classicCcShadeSurfaces = Collections.synchronizedSet(Collections.newSetFromMap(WeakHashMap<View, Boolean>()))
+    // isClassicCcShadeSurface() falls back to Thread.currentThread().stackTrace, and it is called
+    // from every View material setter (several times per tile per layout pass). Memoise the answer
+    // per attached view and drop it whenever the material pipeline is rebuilt.
+    private val classicCcShadeCache = Collections.synchronizedMap(WeakHashMap<View, Boolean>())
+    private val materialObserverHandler = Handler(Looper.getMainLooper())
+    @Volatile private var cachedUseControlPanel: Int = -1
+    @Volatile private var useControlPanelObserverRegistered = false
     private val softGlassRefresh = Runnable {
+        classicCcShadeCache.clear()
         val surfaces = synchronized(softGlassBaselines) {
             softGlassBaselines.map { (view, setters) -> view to setters.toMap() }
         }
@@ -4201,6 +4209,15 @@ class HyperSystemUiModule : XposedModule() {
         view.getTag(CLASSIC_CC_MANAGED_SURFACE_TAG_KEY) == true
 
     private fun isClassicCcShadeSurface(view: View): Boolean {
+        // Only latch positives. During a baseline replay (softGlassRefreshing) the controller
+        // frames are absent from the stack, so a negative from that pass must not be kept.
+        if (classicCcShadeCache[view] == true) return true
+        val resolved = resolveClassicCcShadeSurface(view)
+        if (resolved && view.isAttachedToWindow) classicCcShadeCache[view] = true
+        return resolved
+    }
+
+    private fun resolveClassicCcShadeSurface(view: View): Boolean {
         if (isClassicCcManagedSurface(view) ||
             lockscreenBackdropContainers.contains(view) ||
             isControlCenterTopButtonBackground(view) ||
@@ -4235,12 +4252,55 @@ class HyperSystemUiModule : XposedModule() {
         return false
     }
 
+    /**
+     * Settings.System.getInt() is a binder round-trip to system_server and this decision is read
+     * from every View material setter (several times per tile per layout pass). Keep one local copy
+     * and refresh it from a content observer instead of querying on the scroll path.
+     */
+    private fun isLegacyControlPanel(context: Context): Boolean {
+        // Cheap flag read on the hot path; retries registration until it succeeds.
+        if (!useControlPanelObserverRegistered) ensureUseControlPanelObserved(context)
+        val cached = cachedUseControlPanel
+        if (cached >= 0) return cached == 0
+        val value = runCatching {
+            Settings.System.getInt(context.contentResolver, "use_control_panel", 1)
+        }.getOrDefault(1)
+        cachedUseControlPanel = value
+        return value == 0
+    }
+
+    private fun ensureUseControlPanelObserved(context: Context) {
+        if (useControlPanelObserverRegistered) return
+        synchronized(this) {
+            if (useControlPanelObserverRegistered) return
+            val resolver = (context.applicationContext ?: context).contentResolver
+            if (resolver != null) {
+                runCatching {
+                    resolver.registerContentObserver(
+                        Settings.System.getUriFor("use_control_panel"),
+                        false,
+                        object : ContentObserver(materialObserverHandler) {
+                            override fun onChange(selfChange: Boolean) {
+                                cachedUseControlPanel = runCatching {
+                                    Settings.System.getInt(resolver, "use_control_panel", 1)
+                                }.getOrDefault(1)
+                            }
+                        },
+                    )
+                }.onFailure {
+                    // Leave the flag unset so a later material call can retry the registration.
+                    HookModuleLogger.log(this, Log.INFO, TAG, "use_control_panel observer unavailable", it)
+                    return
+                }
+            }
+            useControlPanelObserverRegistered = true
+        }
+    }
+
     private fun classicCcShadeOverride(view: View): ClassicControlCenterSettings? {
         val s = classicCcShadeRuntime?.settings ?: return null
         if (!s.enabled || !s.shadeBackgroundCustomEnabled) return null
-        val isClassic = runCatching {
-            android.provider.Settings.System.getInt(view.context.contentResolver, "use_control_panel", 1) == 0
-        }.getOrDefault(false)
+        val isClassic = isLegacyControlPanel(view.context)
         if (!isClassic) return null
         return if (isClassicCcShadeSurface(view)) s else null
     }
@@ -4249,9 +4309,7 @@ class HyperSystemUiModule : XposedModule() {
         val s = classicCcShadeRuntime?.settings ?: return null
         if (!s.enabled || s.shadeBackgroundCustomEnabled || s.useGlobalSoftGlass) return null
         if (s.softGlass.refractionBlur == 100) return null
-        val isClassic = runCatching {
-            android.provider.Settings.System.getInt(view.context.contentResolver, "use_control_panel", 1) == 0
-        }.getOrDefault(false)
+        val isClassic = isLegacyControlPanel(view.context)
         if (!isClassic) return null
         return if (isClassicCcShadeSurface(view)) s.softGlass.refractionBlur else null
     }
@@ -4720,7 +4778,9 @@ class HyperSystemUiModule : XposedModule() {
                         rememberSoftGlassBaseline(view, method, arrayOf(chain.getArg(0)))
                         return@intercept chain.proceedWith(view, arrayOf(softGlassColorAlpha(chain.getArg(0) as Int, classicShade.shadeBackgroundOpacity)))
                     }
-                    if (stackContainsAny("ShadeWindowBlurController", "ShadeSolidBackgroundController") && isClassicCcShadeSurface(view)) {
+                    // Cheap latch first: a view already known to be a shade surface skips the
+                    // stack walk entirely on subsequent material calls.
+                    if (isClassicCcShadeSurface(view) && stackContainsAny("ShadeWindowBlurController", "ShadeSolidBackgroundController")) {
                         rememberSoftGlassBaseline(view, method, arrayOf(chain.getArg(0)))
                     }
                     clearFrostHooks?.handleBackgroundColor(view, method, chain.getArg(0) as Int) { args ->

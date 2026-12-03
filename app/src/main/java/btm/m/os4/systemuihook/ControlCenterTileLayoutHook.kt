@@ -30,6 +30,7 @@ import java.lang.reflect.Field
 import java.lang.reflect.Method
 import java.util.Collections
 import java.util.WeakHashMap
+import java.util.concurrent.ConcurrentHashMap
 import kotlin.math.roundToInt
 
 internal object EnlargedTileRadiusRegistry {
@@ -77,6 +78,24 @@ internal class ControlCenterTileLayoutHook(
     private var styleControllerRef: WeakReference<Any>? = null
     private var qsControllerRef: WeakReference<Any>? = null
     private val cardSelections = WeakHashMap<Any, List<String>>()
+
+    // --- Hot-path caches -------------------------------------------------
+    // layoutChunk runs for every recycled child on every scroll frame. Looking up methods,
+    // fields and resource ids by name there meant a full declaredMethods/declaredFields scan
+    // (plus a thrown NoSuchFieldException on the first superclass miss) dozens of times per
+    // frame, which is the dominant Control Center scroll cost. Cache them once per class.
+    private val methodCache = ConcurrentHashMap<String, Method>()
+    private val missingMethodKeys = ConcurrentHashMap.newKeySet<String>()
+    private val fieldCache = ConcurrentHashMap<String, Field>()
+    private val missingFieldKeys = ConcurrentHashMap.newKeySet<String>()
+    private val resourceIdCache = ConcurrentHashMap<String, Int>()
+    private val scratchDecoration = Rect()
+
+    // One Block plan per layout pass: layoutChunk is invoked several times inside a single
+    // onLayoutChildren, and rebuilding the plan each time walked the whole adapter content.
+    private var layoutPassActive = false
+    private var layoutPassAdapter: Any? = null
+    private var layoutPassPlan: Block? = null
 
     private fun isSupportedStyle(style: String?): Boolean = style == "VERTICAL" || style == "HORIZONTAL"
 
@@ -630,6 +649,17 @@ internal class ControlCenterTileLayoutHook(
         return Block(start, fill.tiles.keys.max(), ids, fill.tiles, fill.nativePositions, fill.rows)
     }
 
+    /**
+     * Reuses the plan resolved at the start of the current onLayoutChildren pass. RecyclerView
+     * calls layoutChunk repeatedly while filling one pass; rebuilding the block for each chunk
+     * re-walked the whole adapter content on every scroll frame.
+     */
+    private fun currentBlock(manager: Any?, adapter: Any?): Block? {
+        if (manager == null || adapter == null) return null
+        if (layoutPassActive && adapter === layoutPassAdapter) return layoutPassPlan
+        return block(adapter, manager)
+    }
+
     private fun installManager(clazz: Class<*>) {
         val chunk = method(clazz, "layoutChunk", 4) ?: return
         if (!managerInstalled.add(clazz)) return
@@ -637,29 +667,40 @@ internal class ControlCenterTileLayoutHook(
             module.hook(m).setExceptionMode(ExceptionMode.PROTECTIVE).setId("cc-tiles:restore-oem").intercept { chain ->
                 val manager = chain.thisObject
                 val adapter = managers[manager]?.get()
-                if (manager != null && adapter != null && block(adapter, manager) == null) {
-                    val rv = panels[adapter]?.get()
-                    sliderSizes.entries.toList().forEach { (slider, size) ->
-                        var parent = slider.parent
-                        while (parent is View && parent !== rv) parent = parent.parent
-                        if (parent === rv) {
-                            slider.layoutParams = slider.layoutParams.apply { width = size.first; height = size.second }
-                            sliderSizes.remove(slider)
+                // Resolve the plan once per layout pass; layoutChunk runs several times inside it.
+                val passPlan = if (manager != null && adapter != null) block(adapter, manager) else null
+                layoutPassActive = true
+                layoutPassAdapter = adapter
+                layoutPassPlan = passPlan
+                try {
+                    if (manager != null && adapter != null && passPlan == null) {
+                        val rv = panels[adapter]?.get()
+                        sliderSizes.entries.toList().forEach { (slider, size) ->
+                            var parent = slider.parent
+                            while (parent is View && parent !== rv) parent = parent.parent
+                            if (parent === rv) {
+                                slider.layoutParams = slider.layoutParams.apply { width = size.first; height = size.second }
+                                sliderSizes.remove(slider)
+                            }
                         }
+                        adapted.keys.toList().filter { it.parent === rv }.forEach { root ->
+                            if (adapted[root]?.id == "media") clearMedia(root)
+                            adapted.remove(root)
+                        }
+                        blockExtents.keys.toList().filter { it.parent === rv }.forEach(blockExtents::remove)
                     }
-                    adapted.keys.toList().filter { it.parent === rv }.forEach { root ->
-                        if (adapted[root]?.id == "media") clearMedia(root)
-                        adapted.remove(root)
-                    }
-                    blockExtents.keys.toList().filter { it.parent === rv }.forEach(blockExtents::remove)
+                    chain.proceed()
+                } finally {
+                    layoutPassActive = false
+                    layoutPassAdapter = null
+                    layoutPassPlan = null
                 }
-                chain.proceed()
             }
         }
         module.hook(chunk).setExceptionMode(ExceptionMode.PROTECTIVE).setId("cc-tiles:2d-chunk").intercept { chain ->
             val manager = chain.thisObject
             val adapter = managers[manager]?.get()
-            val plan = if (manager != null && adapter != null) block(adapter, manager) else null
+            val plan = currentBlock(manager, adapter)
             val state = chain.getArg(1)
             val layout = chain.getArg(2)
             val result = chain.getArg(3)
@@ -679,7 +720,7 @@ internal class ControlCenterTileLayoutHook(
                 val result = chain.proceed()
                 val manager = chain.thisObject
                 val adapter = managers[manager]?.get()
-                val plan = if (manager != null && adapter != null) block(adapter, manager) else null
+                val plan = currentBlock(manager, adapter)
                 val anchor = chain.getArg(2)
                 if (plan != null && anchor != null) {
                     val position = field(anchor, "mPosition") as? Int ?: -1
@@ -752,7 +793,8 @@ internal class ControlCenterTileLayoutHook(
             val params = view.layoutParams as ViewGroup.MarginLayoutParams
             set(params, "mSpanIndex", tile.col); set(params, "mSpanSize", tile.w)
             if (forward) call(manager, "addView", view) else call(manager, "addView", view, 0)
-            val decoration = Rect()
+            val decoration = scratchDecoration
+            decoration.set(0, 0, 0, 0)
             call(manager, "calculateItemDecorationsForChild", view, decoration)
             val width = (tile.w * pitch - params.leftMargin - params.rightMargin - decoration.left - decoration.right).coerceAtLeast(1)
             val insets = params.topMargin + params.bottomMargin + decoration.top + decoration.bottom
@@ -821,15 +863,18 @@ internal class ControlCenterTileLayoutHook(
         if (childLayouts.add(layout)) {
             module.hook(layout).setExceptionMode(ExceptionMode.PROTECTIVE).setId("cc-tiles:content:${layout.declaringClass.name}").intercept { chain ->
                 val result = chain.proceed()
-                val root = chain.thisObject as? View
-                val t = adapted[root]
-                val parent = root?.parent
-                val adapter = if (parent is ViewGroup) call(parent, "getAdapter") else null
-                if (root != null && settings.enabled) {
-                    if (t != null && adapter != null && panels[adapter]?.get() === parent &&
-                        isRightPanel(adapter) && field(adapter, "mode")?.toString() == "NORMAL" && isSupportedStyle(adapterStyle(adapter))) {
-                        if (t.id == "media") layoutMedia(root, t) else if (!t.slider) layoutCard(root, t)
-                    }
+                // This hook lands on View.onLayout for plugin children, so it runs for every view
+                // in SystemUI on every layout pass. Exit on a plain map lookup before any
+                // reflection or view-tree walk.
+                if (!settings.enabled) return@intercept result
+                val root = chain.thisObject as? View ?: return@intercept result
+                val t = adapted[root] ?: return@intercept result
+                val parent = root.parent
+                if (parent !is ViewGroup) return@intercept result
+                val adapter = call(parent, "getAdapter") ?: return@intercept result
+                if (panels[adapter]?.get() === parent &&
+                    isRightPanel(adapter) && field(adapter, "mode")?.toString() == "NORMAL" && isSupportedStyle(adapterStyle(adapter))) {
+                    if (t.id == "media") layoutMedia(root, t) else if (!t.slider) layoutCard(root, t)
                 }
                 result
             }
@@ -1197,21 +1242,35 @@ internal class ControlCenterTileLayoutHook(
     }.getOrNull()
 
     private fun dimenPx(context: Context, name: String, fallback: Int): Int {
-        val id = context.resources.getIdentifier(name, "dimen", "miui.systemui.plugin")
+        val id = dimenId(context, name)
         return if (id != 0) runCatching { context.resources.getDimensionPixelSize(id) }.getOrDefault(fallback) else fallback
     }
 
+    private val mediaTimeSetterCache = ConcurrentHashMap<Class<*>, Method>()
+    private val mediaTimeSetterMisses = ConcurrentHashMap.newKeySet<Class<*>>()
+
     private fun applyMediaTime(tv: TextView, ms: Long) {
-        val applied = runCatching {
-            val m = generateSequence<Class<*>>(tv.javaClass) { it.superclass }
-                .flatMap { it.declaredMethods.asSequence() }
-                .firstOrNull { it.name == "setMediaTime" && it.parameterCount == 1 && it.parameterTypes[0] == Long::class.javaPrimitiveType }
-                ?: return@runCatching false
-            m.isAccessible = true
-            m.invoke(tv, ms)
-            true
-        }.getOrDefault(false)
-        if (!applied) tv.text = formatTime(ms)
+        val cls = tv.javaClass
+        val setter = mediaTimeSetterCache[cls] ?: if (cls in mediaTimeSetterMisses) null else {
+            var type: Class<*>? = cls
+            var found: Method? = null
+            while (type != null && found == null) {
+                found = type.declaredMethods.firstOrNull {
+                    it.name == "setMediaTime" && it.parameterCount == 1 &&
+                        it.parameterTypes[0] == Long::class.javaPrimitiveType
+                }
+                type = type.superclass
+            }
+            if (found != null) {
+                found.isAccessible = true
+                mediaTimeSetterCache[cls] = found
+            } else {
+                mediaTimeSetterMisses.add(cls)
+            }
+            found
+        }
+        if (setter != null && runCatching { setter.invoke(tv, ms) }.isSuccess) return
+        tv.text = formatTime(ms)
     }
 
     /**
@@ -1223,6 +1282,13 @@ internal class ControlCenterTileLayoutHook(
         private val mediaRoot = WeakReference(root)
         private val paint = Paint(Paint.ANTI_ALIAS_FLAG)
         private val density = resources.displayMetrics.density
+        private val barBgRect = RectF()
+        private val barFgRect = RectF()
+        private val labelTypeface = Typeface.create(Typeface.DEFAULT, Typeface.NORMAL)
+        private var cachedElapsedMs = Long.MIN_VALUE
+        private var cachedElapsedText = ""
+        private var cachedTotalMs = Long.MIN_VALUE
+        private var cachedTotalText = ""
         private var cachedState: Triple<Float, Long, Long>? = null
         private var nativeContainer: View? = null
         private var nativeSeekBar: SeekBar? = null
@@ -1335,7 +1401,7 @@ internal class ControlCenterTileLayoutHook(
         }
 
         private fun colorRes(context: Context, name: String, fallback: Int): Int {
-            val id = context.resources.getIdentifier(name, "color", "miui.systemui.plugin")
+            val id = colorId(context, name)
             return if (id != 0) runCatching { context.getColor(id) }.getOrDefault(fallback) else fallback
         }
 
@@ -1407,33 +1473,82 @@ internal class ControlCenterTileLayoutHook(
             if (nativeContainer != null) return
             val root = mediaRoot.get() ?: return
             if (!settings.enabled || !hasMediaProgress(root)) return
-            if (mediaEmpty(root)) cachedState = null
-            else readMediaProgress(root)?.let { cachedState = it }
+            // State is refreshed by the 500 ms ticker in syncNow(); never resolve LiveData or
+            // format strings inside the draw pass (it ran on every frame while scrolling).
             val state = cachedState ?: Triple(0f, 0L, 0L)
             val barH = 4f * density
             val barTop = 1f * density
             paint.color = 0x33ffffff
-            canvas.drawRoundRect(RectF(0f, barTop, width.toFloat(), barTop + barH), barH, barH, paint)
+            barBgRect.set(0f, barTop, width.toFloat(), barTop + barH)
+            canvas.drawRoundRect(barBgRect, barH, barH, paint)
             paint.color = 0xe6ffffff.toInt()
-            canvas.drawRoundRect(RectF(0f, barTop, width * state.first, barTop + barH), barH, barH, paint)
-            paint.typeface = Typeface.create(Typeface.DEFAULT, Typeface.NORMAL)
+            barFgRect.set(0f, barTop, width * state.first, barTop + barH)
+            canvas.drawRoundRect(barFgRect, barH, barH, paint)
+            paint.typeface = labelTypeface
             paint.textSize = 10f * density
             paint.color = 0xe6ffffff.toInt()
             val baseline = height - paint.fontMetrics.descent - 1f * density
-            canvas.drawText(formatTime(state.second), 0f, baseline, paint)
-            val total = formatTime(state.third)
+            canvas.drawText(elapsedText(state.second), 0f, baseline, paint)
+            val total = totalText(state.third)
             canvas.drawText(total, width - paint.measureText(total), baseline, paint)
+        }
+
+        private fun elapsedText(ms: Long): String {
+            if (ms != cachedElapsedMs) {
+                cachedElapsedMs = ms
+                cachedElapsedText = formatTime(ms)
+            }
+            return cachedElapsedText
+        }
+
+        private fun totalText(ms: Long): String {
+            if (ms != cachedTotalMs) {
+                cachedTotalMs = ms
+                cachedTotalText = formatTime(ms)
+            }
+            return cachedTotalText
+        }
+    }
+
+    // Media progress is re-read by the 500 ms ticker, so keep the reflective handles instead of
+    // doing Class.forName/getMethod on every read.
+    private val reflectiveGetters = ConcurrentHashMap<String, Method>()
+    private val reflectiveClassCache = ConcurrentHashMap<String, Class<*>>()
+    @Volatile private var mediaInstanceField: java.lang.reflect.Field? = null
+    @Volatile private var mediaGetMetaMethod: Method? = null
+    @Volatile private var mediaGetPositionMethod: Method? = null
+
+    private fun reflectiveGetter(target: Any, name: String): Method? {
+        val cls = target.javaClass
+        val key = cls.name + '#' + name
+        reflectiveGetters[key]?.let { return it }
+        val found = runCatching { cls.getMethod(name) }.getOrNull() ?: return null
+        found.isAccessible = true
+        reflectiveGetters[key] = found
+        return found
+    }
+
+    private fun mediaProgressModelClass(loader: ClassLoader): Class<*>? {
+        val key = "com.android.systemui.MiPlayDetailViewModel"
+        reflectiveClassCache[key]?.let { return it }
+        return runCatching { Class.forName(key, false, loader) }.getOrNull()?.also {
+            reflectiveClassCache[key] = it
+            mediaInstanceField = runCatching { it.getField("INSTANCE") }.getOrNull()
+            mediaGetMetaMethod = runCatching { it.getMethod("getMMediaMetaData") }.getOrNull()
+            mediaGetPositionMethod = runCatching { it.getMethod("getMPosition") }.getOrNull()
         }
     }
 
     private fun readMediaProgress(root: View): Triple<Float, Long, Long>? = runCatching {
-        val c = Class.forName("com.android.systemui.MiPlayDetailViewModel", false, root.javaClass.classLoader)
-        val vm = c.getField("INSTANCE").get(null)
-        val meta = c.getMethod("getMMediaMetaData").invoke(vm)?.let { it.javaClass.getMethod("getValue").invoke(it) } ?: return null
-        val duration = (meta.javaClass.getMethod("getDuration").invoke(meta) as Number).toLong()
+        val c = mediaProgressModelClass(root.javaClass.classLoader) ?: return null
+        val vm = mediaInstanceField?.get(null) ?: return null
+        val metaLive = mediaGetMetaMethod?.invoke(vm) ?: return null
+        val meta = reflectiveGetter(metaLive, "getValue")?.invoke(metaLive) ?: return null
+        val duration = (reflectiveGetter(meta, "getDuration")?.invoke(meta) as? Number)?.toLong() ?: return null
         if (duration <= 0) return null
-        val posLive = c.getMethod("getMPosition").invoke(vm)
-        val pos = ((posLive?.javaClass?.getMethod("getValue")?.invoke(posLive) as? Number)?.toLong() ?: 0L).coerceIn(0L, duration)
+        val posLive = mediaGetPositionMethod?.invoke(vm)
+        val pos = ((posLive?.let { reflectiveGetter(it, "getValue")?.invoke(it) } as? Number)?.toLong() ?: 0L)
+            .coerceIn(0L, duration)
         Triple(pos.toFloat() / duration, pos, duration)
     }.getOrNull()
 
@@ -1450,27 +1565,107 @@ internal class ControlCenterTileLayoutHook(
         view.layout(x,y,x+w.coerceAtLeast(1),y+h.coerceAtLeast(1))
     }
     private fun find(view: View, name: String): View? {
-        val id = view.resources.getIdentifier(name,"id","miui.systemui.plugin")
-        return if(id != 0) view.findViewById(id) else null
+        val id = resourceIdCache[name] ?: run {
+            val resolved = view.resources.getIdentifier(name, "id", "miui.systemui.plugin")
+            resourceIdCache[name] = resolved
+            resolved
+        }
+        return if (id != 0) view.findViewById(id) else null
+    }
+
+    private fun dimenId(context: Context, name: String): Int {
+        val key = "dimen:$name"
+        return resourceIdCache[key] ?: run {
+            val resolved = context.resources.getIdentifier(name, "dimen", "miui.systemui.plugin")
+            resourceIdCache[key] = resolved
+            resolved
+        }
+    }
+
+    private fun colorId(context: Context, name: String): Int {
+        val key = "color:$name"
+        return resourceIdCache[key] ?: run {
+            val resolved = context.resources.getIdentifier(name, "color", "miui.systemui.plugin")
+            resourceIdCache[key] = resolved
+            resolved
+        }
     }
 
     private fun field(target: Any?, name: String): Any? = target?.let { findField(it.javaClass,name)?.get(it) }
     private fun set(target: Any, name: String, value: Any) { (findField(target.javaClass,name) ?: error("Missing $name")).set(target,value) }
-    private fun findField(clazz: Class<*>, name: String): Field? = generateSequence(clazz) { it.superclass }
-        .mapNotNull { runCatching { it.getDeclaredField(name).apply { isAccessible = true } }.getOrNull() }.firstOrNull()
-    private fun method(clazz: Class<*>, name: String, count: Int): Method? = generateSequence(clazz) { it.superclass }
-        .mapNotNull { type -> type.declaredMethods.firstOrNull { it.name == name && it.parameterCount == count } }.firstOrNull()?.apply { isAccessible = true }
+
+    private fun findField(clazz: Class<*>, name: String): Field? {
+        val key = clazz.name + '#' + name
+        fieldCache[key]?.let { return it }
+        if (key in missingFieldKeys) return null
+        var type: Class<*>? = clazz
+        while (type != null) {
+            try {
+                val found = type.getDeclaredField(name)
+                found.isAccessible = true
+                fieldCache[key] = found
+                return found
+            } catch (_: NoSuchFieldException) {
+                // Field lives in a superclass: keep walking without re-throwing next frame.
+            } catch (_: SecurityException) {
+                break
+            }
+            type = type.superclass
+        }
+        missingFieldKeys.add(key)
+        return null
+    }
+
+    private fun method(clazz: Class<*>, name: String, count: Int): Method? {
+        val key = clazz.name + '#' + name + '/' + count
+        methodCache[key]?.let { return it }
+        if (key in missingMethodKeys) return null
+        var type: Class<*>? = clazz
+        while (type != null) {
+            val found = type.declaredMethods.firstOrNull { it.name == name && it.parameterCount == count }
+            if (found != null) {
+                found.isAccessible = true
+                methodCache[key] = found
+                return found
+            }
+            type = type.superclass
+        }
+        missingMethodKeys.add(key)
+        return null
+    }
+
     private fun call(target: Any?, name: String, vararg args: Any): Any? {
         target ?: return null
-        val m = generateSequence(target.javaClass) { it.superclass }.flatMap { it.declaredMethods.asSequence() }.firstOrNull { m ->
-            m.name == name && m.parameterCount == args.size && m.parameterTypes.zip(args).all { (type,arg) ->
-                type.isInstance(arg) ||
-                    (type == Int::class.javaPrimitiveType && arg is Int) ||
-                    (type == Long::class.javaPrimitiveType && arg is Long) ||
-                    (type == Boolean::class.javaPrimitiveType && arg is Boolean)
+        val clazz = target.javaClass
+        val key = buildString(48) {
+            append("call:").append(clazz.name).append('#').append(name).append('/').append(args.size)
+            for (arg in args) append(':').append(arg.javaClass.name)
+        }
+        val cached = methodCache[key]
+        val m = when {
+            cached != null -> cached
+            key in missingMethodKeys -> return null
+            else -> findCallable(clazz, name, args)?.also { methodCache[key] = it }
+                ?: run { missingMethodKeys.add(key); return null }
+        }
+        return m.invoke(target, *args)
+    }
+
+    private fun findCallable(clazz: Class<*>, name: String, args: Array<out Any>): Method? {
+        var type: Class<*>? = clazz
+        while (type != null) {
+            val found = type.declaredMethods.firstOrNull { m ->
+                m.name == name && m.parameterCount == args.size && m.parameterTypes.zip(args).all { (param, arg) ->
+                    param.isInstance(arg) ||
+                        (param == Int::class.javaPrimitiveType && arg is Int) ||
+                        (param == Long::class.javaPrimitiveType && arg is Long) ||
+                        (param == Boolean::class.javaPrimitiveType && arg is Boolean)
+                }
             }
-        } ?: return null
-        return m.apply { isAccessible = true }.invoke(target,*args)
+            if (found != null) return found.apply { isAccessible = true }
+            type = type.superclass
+        }
+        return null
     }
     companion object {
         private const val ADAPTER = "miui.systemui.controlcenter.panel.main.recyclerview.MainPanelAdapter"

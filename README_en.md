@@ -1,3 +1,15 @@
+> ## ⚠️ Unofficial Modified Build
+>
+> This repository is an **unofficial modified (derivative) version** of [ColdP/HyperChanger](https://github.com/ColdP/HyperChanger), maintained by [@shibry88-netizen](https://github.com/shibry88-netizen). It is **not published by the original author**.
+>
+> - **Scope of changes**: performance-only fixes for Control Center scrolling jank and device heat (reflection/resource lookup caching, fewer stack walks and cross-process reads on hot paths, timer-driven media progress). **No UI, interaction, settings or behaviour changes.**
+> - **Baseline**: upstream `v1.2.3` (commit [`07ebec3`](https://github.com/ColdP/HyperChanger/commit/07ebec3)).
+> - **License**: **AGPL-3.0-or-later**, as upstream. All source of this modified version is published here, with the modifications marked, as AGPL requires.
+> - **Support**: please file issues in this repository only; do not contact the original author. Upstream Telegram/QQ groups are unrelated to this build.
+> - **Artifacts**: APKs are built by GitHub Actions and **debug-signed**, for testing only. Back up before flashing and keep a way to disable the module via Vector / LSPosed / Recovery.
+>
+> Everything except the performance changes described above remains the work of btm_m and the upstream contributors.
+
 <p align="center">
   <img src="app/src/main/res/drawable/ic_hyperchanger_full.png" alt="HyperChanger Icon" width="128">
 </p>

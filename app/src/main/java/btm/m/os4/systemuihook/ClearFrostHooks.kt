@@ -20,6 +20,7 @@ import io.github.libxposed.api.XposedInterface.HookBuilder
 import io.github.libxposed.api.XposedModule
 import java.lang.reflect.Executable
 import java.lang.reflect.Method
+import java.util.Collections
 import java.util.WeakHashMap
 
 /**
@@ -69,6 +70,11 @@ internal class ClearFrostHooks(
     private val systemUiBlendBaselines = WeakHashMap<View, BlendIntArrayBaseline>()
     private val styledSurfaces = WeakHashMap<View, StyledSurfaceRecord>()
     private val shadowBlockedViews = WeakHashMap<View, Boolean>()
+    // Stack-walking classification runs on every blend application, i.e. several times per tile
+    // per layout pass. A surface keeps its role for the lifetime of the view, so memoise it.
+    private val surfaceKindCache = Collections.synchronizedMap(WeakHashMap<View, SurfaceKind>())
+    private val shadowStackBlocked = Collections.synchronizedMap(WeakHashMap<View, Boolean>())
+    private val resourceEntryNames = Collections.synchronizedMap(HashMap<Int, String>())
 
     private val setMiBloomStrokeMethod: Method? by lazy {
         runCatching { View::class.java.getMethod("setMiBloomStroke", FloatArray::class.java) }.getOrNull()
@@ -90,6 +96,8 @@ internal class ClearFrostHooks(
     }
 
     private val refreshRunnable = Runnable {
+        surfaceKindCache.clear()
+        shadowStackBlocked.clear()
         val setterSnapshots = synchronized(viewSetterBaselines) {
             viewSetterBaselines.map { (view, setters) -> view to setters.toMap() }
         }
@@ -533,16 +541,33 @@ internal class ClearFrostHooks(
     }
 
     private fun classifySurface(view: View): SurfaceKind {
+        // Replaying a stored baseline re-enters this hook with a synthetic call stack; that pass
+        // must never be memoised or it would freeze the fallback kind onto real shade surfaces.
+        if (refreshing.get() == true) return resolveSurfaceKind(view)
+        surfaceKindCache[view]?.let { return it }
+        // Only type-derived answers are stable per view. Anything that needed the call stack
+        // (shade controllers vs control center vs notification) stays context-dependent and is
+        // therefore recomputed instead of cached.
+        val byType = classifySurfaceByType(view) ?: return resolveSurfaceKind(view)
+        if (view.isAttachedToWindow) surfaceKindCache[view] = byType
+        return byType
+    }
+
+    private fun classifySurfaceByType(view: View): SurfaceKind? {
         if (isShadeBackgroundView(view)) return SurfaceKind.SHADE_BACKDROP
         if (isNotificationRowBackground(view) || isMediaNotificationView(view) ||
             view.javaClass.name == "com.miui.systemui.widget.CircleAndTickAnimView"
         ) {
             return SurfaceKind.NOTIFICATION_ELEMENT
         }
-        val viewClass = view.javaClass.name
-        if (viewClass.startsWith("miui.systemui.controlcenter.")) {
+        if (view.javaClass.name.startsWith("miui.systemui.controlcenter.")) {
             return SurfaceKind.CONTROL_CENTER_ELEMENT
         }
+        return null
+    }
+
+    private fun resolveSurfaceKind(view: View): SurfaceKind {
+        classifySurfaceByType(view)?.let { return it }
         val stack = Thread.currentThread().stackTrace
         for (frame in stack) {
             val name = frame.className
@@ -596,28 +621,40 @@ internal class ClearFrostHooks(
     private fun canApplyShadow(view: View, kind: SurfaceKind): Boolean {
         if (kind != SurfaceKind.CONTROL_CENTER_ELEMENT) return false
         if (synchronized(shadowBlockedViews) { shadowBlockedViews[view] == true }) return false
-        val idName = runCatching {
-            if (view.id != View.NO_ID) view.resources.getResourceEntryName(view.id) else ""
-        }.getOrDefault("")
+        val idName = resourceEntryName(view)
         if (idName == "progress_bg" || idName == "progressBg" || idName == "v_progress_bg" ||
             idName == "content_bg" || idName == "blur_bg" || idName == "media_bg" ||
             idName == "backgroundNormal" || idName == "backgroundDimmed"
         ) {
             return false
         }
-        if (stackContainsAny(
+        // Only latch positives: a view first seen outside edit mode must still be re-checked
+        // when EditButtonController appears in the stack later.
+        var stackBlocked = synchronized(shadowStackBlocked) { shadowStackBlocked[view] == true }
+        if (!stackBlocked) {
+            stackBlocked = stackContainsAny(
                 "ToggleSliderViewHolder",
                 "BrightnessPanelSliderDelegate",
                 "BrightnessWindowSliderView",
                 "SecondaryPanelControllerBase",
                 "EditButtonController",
             )
-        ) {
+            if (stackBlocked) synchronized(shadowStackBlocked) { shadowStackBlocked[view] = true }
+        }
+        if (stackBlocked) {
             synchronized(shadowBlockedViews) { shadowBlockedViews[view] = true }
             return false
         }
         if (hasOverlappingForegroundSibling(view)) return false
         return true
+    }
+
+    private fun resourceEntryName(view: View): String {
+        if (view.id == View.NO_ID) return ""
+        resourceEntryNames[view.id]?.let { return it }
+        val name = runCatching { view.resources.getResourceEntryName(view.id) }.getOrDefault("")
+        resourceEntryNames[view.id] = name
+        return name
     }
 
     private fun hasOverlappingForegroundSibling(view: View): Boolean {

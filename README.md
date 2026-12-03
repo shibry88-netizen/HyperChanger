@@ -1,3 +1,15 @@
+> ## ⚠️ 这是二改版本（非官方）
+>
+> 本仓库是 [ColdP/HyperChanger](https://github.com/ColdP/HyperChanger) 的**二改（衍生）版本**，由 [@shibry88-netizen](https://github.com/shibry88-netizen) 维护，**不是原作者发布**。
+>
+> - **改动范围**：仅针对「控制中心启用自定义功能后上下滑动卡顿」与「日常使用发热」做性能优化（反射与资源查找加缓存、减少热路径上的调用栈抓取与跨进程读取、媒体进度改由定时器驱动）。**未改动任何 UI、交互、设置项与功能语义。**
+> - **基线版本**：上游 `v1.2.3`（commit [`07ebec3`](https://github.com/ColdP/HyperChanger/commit/07ebec3)）。
+> - **许可证**：沿用上游 **AGPL-3.0-or-later**。依 AGPL 要求，本二改同样开放全部源码，并在此标注修改。
+> - **反馈渠道**：本二改的问题请提到本仓库 Issues，**请不要打扰原作者**；上游的 Telegram 群、QQ 群与本二改无关。
+> - **构建产物**：APK 由 GitHub Actions 自动构建，为 **debug 签名**版本，仅供测试；刷入前请备份，并保留用 Vector / LSPosed / Recovery 禁用模块的退路。
+>
+> 除上述性能改动外，其余一切设计与实现版权归原作者 btm_m 及各位贡献者所有。
+
 <p align="center">
   <img src="app/src/main/res/drawable/ic_hyperchanger_full.png" alt="HyperChanger 图标" width="128">
 </p>
