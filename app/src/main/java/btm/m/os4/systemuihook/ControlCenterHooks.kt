@@ -35,6 +35,7 @@ internal class ControlCenterHooks(
         }
     }
     private val controlCenterFocusModeHook by lazy { ControlCenterFocusModeHook(module) }
+    private val controlCenterMutePillHook by lazy { ControlCenterMutePillHook(module) }
     private val controlCenterMediaBigCoverHook by lazy { ControlCenterMediaBigCoverHook(module) }
     private val controlCenterMultiPageHook by lazy {
         ControlCenterMultiPageHook(module) { content, container ->
@@ -54,6 +55,7 @@ internal class ControlCenterHooks(
         controlCenterClockHook.install(classLoader, preferences)
         controlCenterTileLayoutHook.install(classLoader, preferences)
         controlCenterFocusModeHook.install(classLoader, preferences)
+        controlCenterMutePillHook.install(classLoader, preferences)
         controlCenterConnectivityWidgetHook.install(classLoader, preferences)
         ControlCenterOverlayBackRouter.install(module, classLoader)
         controlCenterMultiPageHook.install(classLoader, preferences)
@@ -69,6 +71,7 @@ internal class ControlCenterHooks(
         controlCenterClockHook.onClassLoaded(loadedClass, preferences)
         controlCenterTileLayoutHook.onClassLoaded(loadedClass, preferences)
         controlCenterFocusModeHook.onClassLoaded(loadedClass, preferences)
+        controlCenterMutePillHook.onClassLoaded(loadedClass, preferences)
         controlCenterConnectivityWidgetHook.onClassLoaded(loadedClass, preferences)
         ControlCenterOverlayBackRouter.onClassLoaded(module, loadedClass)
         controlCenterMultiPageHook.onClassLoaded(loadedClass, preferences)

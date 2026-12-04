@@ -16,6 +16,7 @@ import android.graphics.PorterDuffColorFilter
 import android.graphics.Rect
 import android.graphics.drawable.BitmapDrawable
 import android.graphics.drawable.Drawable
+import android.media.AudioManager
 import android.net.Uri
 import android.util.Base64
 import android.util.LruCache
@@ -469,6 +470,14 @@ internal object CcFocusIcons {
             "T480-80q-13 0-21.5-8.5T450-110v-65l-50 42q-10 8-22 7.5T358-136q-8-10-7.5-22.5T361-179l89-75v-174Z",
     )
 
+    // Classic 24x24 Material ringer glyphs shared by the wide Mute pill.
+    private const val RINGER_VOLUME_UP =
+        "M3 9v6h4l5 5V4L7 9H3zm13.5 3c0-1.77-1.02-3.29-2.5-4.03v8.05c1.48-.73 2.5-2.25 2.5-4.02zM14 3.23v2.06c2.89.86 5 3.54 5 6.71s-2.11 5.85-5 6.71v2.06c4.01-.91 7-4.49 7-8.77s-2.99-7.86-7-8.77z"
+    private const val RINGER_VOLUME_OFF =
+        "M16.5 12c0-1.77-1.02-3.29-2.5-4.03v2.21l2.45 2.45c.03-.2.05-.41.05-.63zm2.5 0c0 .94-.2 1.82-.54 2.64l1.51 1.51C20.63 14.91 21 13.5 21 12c0-4.28-2.99-7.86-7-8.77v2.06c2.89.86 5 3.54 5 6.71zM4.27 3L3 4.27 7.73 9H3v6h4l5 5v-6.73l4.25 4.25c-.67.52-1.42.93-2.25 1.18v2.06c1.38-.31 2.63-.95 3.69-1.81L19.73 21 21 19.73l-9-9L4.27 3zM12 4L9.91 6.09 12 8.18V4z"
+    private const val RINGER_VIBRATION =
+        "M0,15h2V9H0V15zM3,19h2V5H3V19zM22,9v6h2V9H22zM19,5v14h2V5H19zM16.5,19h-9C6.67,19 6,18.33 6,17.5v-11C6,5.67 6.67,5 7.5,5h9C17.33,5 18,5.67 18,6.5v11C18,18.33 17.33,19 16.5,19z"
+
     private val parsedPaths = mutableMapOf<String, Path>()
     private val customDrawableCache = LruCache<String, ByteArray>(16)
 
@@ -480,6 +489,16 @@ internal object CcFocusIcons {
 
     fun arrowUpDownDrawable(color: Int): Drawable =
         VectorPathDrawable(parsedPath("__arrow_up_down__", ARROW_UP_DOWN_PATH), 0f, 0f, 10f, 16f, color)
+
+    /** Ring / Vibrate / Silent glyph for the wide Mute pill and its ringer picker. */
+    fun ringerDrawable(ringerMode: Int, color: Int): Drawable {
+        val (key, data) = when (ringerMode) {
+            AudioManager.RINGER_MODE_SILENT -> "__ringer_silent__" to RINGER_VOLUME_OFF
+            AudioManager.RINGER_MODE_VIBRATE -> "__ringer_vibrate__" to RINGER_VIBRATION
+            else -> "__ringer_normal__" to RINGER_VOLUME_UP
+        }
+        return VectorPathDrawable(parsedPath(key, data), 0f, 0f, 24f, 24f, color, Path.FillType.WINDING)
+    }
 
     fun builtInDrawable(iconKey: String, color: Int): Drawable {
         val key = if (iconKey in materialSymbolPaths) iconKey else FOCUS_ICON_MOON
@@ -587,6 +606,7 @@ internal object CcFocusIcons {
         private val viewportW: Float,
         private val viewportH: Float,
         color: Int,
+        private val fillType: Path.FillType = Path.FillType.EVEN_ODD,
     ) : Drawable() {
         private val paint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
             style = Paint.Style.FILL
@@ -606,7 +626,7 @@ internal object CcFocusIcons {
             matrix.postScale(scale, scale)
             matrix.postTranslate(dx, dy)
             sourcePath.transform(matrix, transformed)
-            transformed.fillType = Path.FillType.EVEN_ODD
+            transformed.fillType = fillType
             canvas.drawPath(transformed, paint)
         }
 
