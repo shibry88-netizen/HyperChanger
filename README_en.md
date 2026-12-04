@@ -2,13 +2,18 @@
 >
 > This repository is an **unofficial modified (derivative) version** of [ColdP/HyperChanger](https://github.com/ColdP/HyperChanger), maintained by [@shibry88-netizen](https://github.com/shibry88-netizen). It is **not published by the original author**.
 >
-> - **Scope of changes**: performance-only fixes for Control Center scrolling jank and device heat (reflection/resource lookup caching, fewer stack walks and cross-process reads on hot paths, timer-driven media progress). **No UI, interaction, settings or behaviour changes.**
+> - **Scope of changes**:
+>   1. **Performance**: less Control Center scrolling jank and device heat (reflection/resource lookup caching, fewer stack walks and cross-process reads on hot paths, timer-driven media progress).
+>   2. **Fix**: QQ Music lockscreen playlist artwork was blank because only `http(s)` artwork URIs were recognised; `content://` and `file://` URIs are now supported.
+>   3. **Visual parity**: the 2×1 "Mute" tile now uses the same capsule as "Focus mode" (circular icon, two-line label, up/down chevron); tapping the chevron switches between Ring / Vibrate / Silent. A 1×1 Mute tile keeps the stock card.
+>
+>   Apart from these three items, **no other UI, interaction, settings or behaviour changes** were made.
 > - **Baseline**: upstream `v1.2.3` (commit [`07ebec3`](https://github.com/ColdP/HyperChanger/commit/07ebec3)).
 > - **License**: **AGPL-3.0-or-later**, as upstream. All source of this modified version is published here, with the modifications marked, as AGPL requires.
 > - **Support**: please file issues in this repository only; do not contact the original author. Upstream Telegram/QQ groups are unrelated to this build.
 > - **Artifacts**: APKs are built by GitHub Actions and signed with this repository's **fixed product keystore** (not the official key), so later builds upgrade in place without uninstalling. Back up before flashing and keep a way to disable the module via Vector / LSPosed / Recovery.
 >
-> Everything except the performance changes described above remains the work of btm_m and the upstream contributors.
+> Everything except the three items described above remains the work of btm_m and the upstream contributors.
 
 <p align="center">
   <img src="app/src/main/res/drawable/ic_hyperchanger_full.png" alt="HyperChanger Icon" width="128">
